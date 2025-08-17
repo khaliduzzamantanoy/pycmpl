@@ -1,0 +1,8 @@
+services:
+  pycmplyer:
+    image: pycmplyer
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    ports:
+      - 5791:5791

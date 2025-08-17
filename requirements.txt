@@ -1,0 +1,69 @@
+# Core Flask Framework
+Flask
+Werkzeug
+
+# WebSocket Support for Real-time Communication
+Flask-SocketIO
+python-socketio
+python-engineio
+
+# WSGI Server for Production
+gunicorn
+eventlet
+
+# System Monitoring and Process Management
+psutil
+
+# Redis Support for Scaling (Optional but recommended)
+redis
+Flask-Redis
+
+# Task Queue for Better Scaling (Optional)
+celery
+
+# Security and Rate Limiting
+Flask-Limiter
+
+# CORS Support for Cross-Origin Requests
+Flask-CORS
+
+# Environment Variables Management
+python-dotenv
+
+# JSON Web Tokens for User Authentication (Optional)
+PyJWT
+
+# Database Support (Optional for user management)
+Flask-SQLAlchemy
+Flask-Migrate
+
+# Caching Support
+Flask-Caching
+
+# Logging and Monitoring
+structlog
+
+# HTTP Client for External API Calls (Optional)
+requests
+
+# Configuration Management
+configparser
+
+# Time and Date Utilities
+python-dateutil
+
+# UUID Generation (Built-in but explicit for clarity)
+# uuid - Built-in Python module
+
+# Threading and Concurrent Processing (Built-in)
+# threading - Built-in Python module
+# queue - Built-in Python module
+# subprocess - Built-in Python module
+# tempfile - Built-in Python module
+
+# Development Dependencies (Optional - for development only)
+# Uncomment these for development
+# pytest==7.4.3
+# pytest-flask==1.3.0
+# black==23.11.0
+# flake8==6.1.0
