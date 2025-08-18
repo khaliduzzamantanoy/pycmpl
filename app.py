@@ -1,6 +1,5 @@
 # app.py
 from flask import Flask, request, jsonify, render_template_string
-from flask_socketio import SocketIO, emit, join_room
 import subprocess
 import tempfile
 import os
@@ -24,14 +23,13 @@ def which(cmd):
     return _which(cmd)
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'change-this-secret'
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
 # ------------ Queue & workers ------------
 EXECUTOR_WORKERS = 8
 MAX_QUEUE = 200
 job_queue = queue.Queue()
 active_jobs = {}
+completed_jobs = {}  # Store results for polling
 started_at = time.time()
 
 stats = {
@@ -201,6 +199,8 @@ def worker():
                 stats['with_warnings'] += 1
 
             active_jobs.pop(cid, None)
+            
+            # Store result for polling
             payload = {
                 'compilation_id': cid,
                 'success': res['success'],
@@ -213,30 +213,26 @@ def worker():
                 'exit_code': res.get('exit_code'),
                 'signal': res.get('signal'),
                 'runtime_error': res.get('runtime_error',''),
-                # guarantee an 'output' field for older clients
-                'output': res.get('compile_stderr','') if not res['success'] else (res.get('stdout','') or '')
+                'output': res.get('compile_stderr','') if not res['success'] else (res.get('stdout','') or ''),
+                'completed_at': time.time()
             }
-            socketio.emit('compilation_result', payload, to=job['room'])
-            broadcast_stats()
+            completed_jobs[cid] = payload
+            
         except Exception as e:
-            socketio.emit('compilation_result', {
+            completed_jobs[job.get('compilation_id','')] = {
                 'compilation_id': job.get('compilation_id',''),
                 'success': False,
                 'compile_time_ms': 0,
                 'compile_stderr': f'Internal error: {e}',
-                'output': f'Internal error: {e}'
-            }, to=job.get('room'))
+                'output': f'Internal error: {e}',
+                'completed_at': time.time()
+            }
         finally:
             job_queue.task_done()
 
 for _ in range(EXECUTOR_WORKERS):
     t = threading.Thread(target=worker, daemon=True)
     t.start()
-
-def broadcast_stats():
-    s = stats.copy()
-    s['queue_length'] = job_queue.qsize()
-    socketio.emit('stats_update', s)
 
 # -------------- UI --------------
 HTML = r'''
@@ -246,7 +242,6 @@ HTML = r'''
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Online C Compiler</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
 <style>
 *{box-sizing:border-box} body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);min-height:100vh;padding:20px}
 .container{max-width:1200px;margin:0 auto;background:#fff;border-radius:16px;box-shadow:0 20px 40px rgba(0,0,0,.1);overflow:hidden}
@@ -332,15 +327,19 @@ int main(void){
 </div>
 
 <script>
-const socket = io();
-let myRoom = null, currentId = null;
+let currentId = null;
+let pollInterval = null;
 
 function setStatus(kind, text){
   const el = document.getElementById('status');
   el.className = 'status ' + kind;
   el.textContent = text;
 }
-function setOut(text){ document.getElementById('out').textContent = text; }
+
+function setOut(text){ 
+  document.getElementById('out').textContent = text; 
+}
+
 function updStats(s){
   document.getElementById('total').textContent = s.total_compilations;
   const rate = s.total_compilations ? Math.round(100 * s.successful_compilations / s.total_compilations) : 0;
@@ -389,7 +388,7 @@ int main(void){
   printf("Result: %s\\n", isPalindrome(input)? "PALINDROME":"NOT a palindrome");
   return 0;
 }`;
-    document.getElementById('stdin').value = '';
+    document.getElementById('stdin').value = 'A man a plan a canal Panama';
   } else if(name==='scanf'){
     document.getElementById('code').value =
 `#include <stdio.h>
@@ -398,54 +397,107 @@ int main(void){
   printf("n*2 = %d\\n", n*2);
   return 0;
 }`;
-    document.getElementById('stdin').value = '21\\n';
+    document.getElementById('stdin').value = '21';
   }
 }
 
-function compileRun(){
-  const code = document.getElementById('code').value.trim();
-  if(!code){ setOut('Error: Please paste some C code.'); return; }
-  currentId = Date.now().toString();
-  setStatus('compiling','Compiling…');
-  setOut('🔄 Compiling your code...');
-  document.getElementById('run').disabled = true;
-  socket.emit('compile_request', {
-    compilation_id: currentId,
-    code,
-    stdin: document.getElementById('stdin').value,
-    c_standard: document.getElementById('cstd').value,
-    opt_level: document.getElementById('opt').value
-  });
+async function fetchStats() {
+  try {
+    const resp = await fetch('/api/stats');
+    const data = await resp.json();
+    updStats(data);
+  } catch(e) {
+    console.log('Stats fetch failed:', e);
+  }
 }
 
-socket.on('connect', ()=>{ socket.emit('join_my_room'); });
-socket.on('joined_room', (d)=>{ myRoom = d.room; socket.emit('get_stats'); });
+async function pollResult(compId) {
+  try {
+    const resp = await fetch(`/api/result/${compId}`);
+    const data = await resp.json();
+    
+    if (data.status === 'completed') {
+      clearInterval(pollInterval);
+      handleResult(data.result);
+      document.getElementById('run').disabled = false;
+    } else if (data.status === 'not_found') {
+      clearInterval(pollInterval);
+      setOut('❌ Compilation job not found or expired');
+      setStatus('error', 'Job Not Found');
+      document.getElementById('run').disabled = false;
+    }
+    // If status is 'pending', keep polling
+  } catch(e) {
+    clearInterval(pollInterval);
+    setOut('❌ Network error while checking results');
+    setStatus('error', 'Network Error');
+    document.getElementById('run').disabled = false;
+  }
+}
 
-socket.on('compilation_result', (d)=>{
-  if(d.compilation_id !== currentId) return;
-  let text = `⏱ Compile time: ${d.compile_time_ms ?? 0} ms\n`;
-  if(d.warnings){ text += `\n⚠️ Warnings:\n${d.warnings}\n`; }
+function handleResult(d) {
+  let text = `⏱ Compile time: ${d.compile_time_ms ?? 0} ms\\n`;
+  if(d.warnings){ text += `\\n⚠️ Warnings:\\n${d.warnings}\\n`; }
   if(!d.success){
     const err = (typeof d.compile_stderr === 'string' && d.compile_stderr.length)
       ? d.compile_stderr
       : ((typeof d.output === 'string' && d.output.length) ? d.output : 'Unknown compilation error');
-    text += `\n❌ Compilation Failed:\n${err}\n`;
+    text += `\\n❌ Compilation Failed:\\n${err}\\n`;
     setStatus('error','Compilation Failed');
   } else {
-    text += `\n✅ Compilation Successful`;
-    text += `\n⏱ Run time: ${d.run_time_ms ?? 0} ms`;
-    text += `\n🔚 Exit: code=${d.exit_code} signal=${d.signal}\n`;
-    if(d.runtime_error){ text += `\n💥 Runtime Error: ${d.runtime_error}\n`; }
-    text += `\n— stdout —\n${d.stdout || ''}`;
-    if(d.stderr){ text += `\n— stderr —\n${d.stderr}`; }
+    text += `\\n✅ Compilation Successful`;
+    text += `\\n⏱ Run time: ${d.run_time_ms ?? 0} ms`;
+    text += `\\n🔚 Exit: code=${d.exit_code} signal=${d.signal}\\n`;
+    if(d.runtime_error){ text += `\\n💥 Runtime Error: ${d.runtime_error}\\n`; }
+    text += `\\n— stdout —\\n${d.stdout || ''}`;
+    if(d.stderr){ text += `\\n— stderr —\\n${d.stderr}`; }
     setStatus(d.warnings ? 'warn' : 'success', d.warnings ? 'Compiled with warnings' : 'Compilation Successful');
   }
   setOut(text.trim());
-  document.getElementById('run').disabled = false;
-});
+}
 
-socket.on('stats_update', updStats);
-socket.on('disconnect', ()=> setStatus('error','Disconnected'));
+async function compileRun(){
+  const code = document.getElementById('code').value.trim();
+  if(!code){ setOut('Error: Please paste some C code.'); return; }
+  
+  currentId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+  setStatus('compiling','Compiling…');
+  setOut('🔄 Compiling your code...');
+  document.getElementById('run').disabled = true;
+  
+  try {
+    const resp = await fetch('/api/compile', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        compilation_id: currentId,
+        code,
+        stdin: document.getElementById('stdin').value,
+        c_standard: document.getElementById('cstd').value,
+        opt_level: document.getElementById('opt').value
+      })
+    });
+    
+    const result = await resp.json();
+    if (result.queued) {
+      // Start polling for result
+      pollInterval = setInterval(() => pollResult(currentId), 500);
+    } else {
+      setOut('❌ ' + (result.error || 'Failed to queue compilation'));
+      setStatus('error', 'Queue Error');
+      document.getElementById('run').disabled = false;
+    }
+  } catch(e) {
+    setOut('❌ Network error: ' + e.message);
+    setStatus('error', 'Network Error');
+    document.getElementById('run').disabled = false;
+  }
+}
+
+// Load stats on page load
+fetchStats();
+// Refresh stats every 5 seconds
+setInterval(fetchStats, 5000);
 </script>
 </body>
 </html>
@@ -473,39 +525,28 @@ def health():
         'stats': stats
     })
 
-@socketio.on('join_my_room')
-def join_my_room():
-    join_room(request.sid)
-    emit('joined_room', {'room': request.sid})
-
-@socketio.on('get_stats')
-def get_stats():
+@app.route('/api/stats')
+def api_stats():
     s = stats.copy()
     s['queue_length'] = job_queue.qsize()
-    emit('stats_update', s)
+    return jsonify(s)
 
-@socketio.on('compile_request')
-def compile_request(data):
+@app.route('/api/compile', methods=['POST'])
+def api_compile():
+    data = request.get_json()
+    
     if job_queue.qsize() >= MAX_QUEUE:
-        emit('compilation_result', {
-            'compilation_id': data.get('compilation_id',''),
-            'success': False,
-            'compile_time_ms': 0,
-            'compile_stderr': 'Server busy. Please try again shortly.',
-            'output': 'Server busy. Please try again shortly.'
+        return jsonify({
+            'queued': False,
+            'error': 'Server busy. Please try again shortly.'
         })
-        return
 
     code = data.get('code','')
     if not code.strip():
-        emit('compilation_result', {
-            'compilation_id': data.get('compilation_id',''),
-            'success': False,
-            'compile_time_ms': 0,
-            'compile_stderr': 'Error: No code provided.',
-            'output': 'Error: No code provided.'
+        return jsonify({
+            'queued': False,
+            'error': 'No code provided.'
         })
-        return
 
     cid = data.get('compilation_id', str(uuid.uuid4()))
     job = {
@@ -513,20 +554,45 @@ def compile_request(data):
         'code': code,
         'stdin': data.get('stdin',''),
         'c_standard': data.get('c_standard','c17'),
-        'opt_level': data.get('opt_level','-O2'),
-        'room': request.sid
+        'opt_level': data.get('opt_level','-O2')
     }
-    active_jobs[cid] = {'t': datetime.utcnow(), 'sid': request.sid}
+    active_jobs[cid] = {'t': datetime.utcnow()}
     stats['active_users'] = len(active_jobs)
     job_queue.put(job)
-    broadcast_stats()
+    
+    return jsonify({'queued': True, 'compilation_id': cid})
+
+@app.route('/api/result/<compilation_id>')
+def api_result(compilation_id):
+    if compilation_id in completed_jobs:
+        result = completed_jobs.pop(compilation_id)  # Remove after serving
+        return jsonify({
+            'status': 'completed',
+            'result': result
+        })
+    elif compilation_id in active_jobs:
+        return jsonify({
+            'status': 'pending'
+        })
+    else:
+        return jsonify({
+            'status': 'not_found'
+        })
 
 def cleanup():
     while True:
         now = datetime.utcnow()
+        # Clean up old active jobs
         for cid, m in list(active_jobs.items()):
             if (now - m['t']) > timedelta(seconds=90):
                 active_jobs.pop(cid, None)
+        
+        # Clean up old completed jobs (older than 5 minutes)
+        cutoff = time.time() - 300
+        for cid, result in list(completed_jobs.items()):
+            if result.get('completed_at', 0) < cutoff:
+                completed_jobs.pop(cid, None)
+        
         stats['active_users'] = len(active_jobs)
         time.sleep(30)
 
@@ -535,4 +601,4 @@ threading.Thread(target=cleanup, daemon=True).start()
 if __name__ == '__main__':
     print("🚀 Starting Flask C Compiler Server at http://localhost:5791")
     print("📊 Health: http://localhost:5791/health")
-    socketio.run(app, host='0.0.0.0', port=5791, debug=False)
+    app.run(host='0.0.0.0', port=5791, debug=False, threaded=True)
